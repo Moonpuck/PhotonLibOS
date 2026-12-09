@@ -281,12 +281,14 @@ void libcurl_fini() {
     cctx.g_timer = nullptr;
     delete cctx.g_loop;
     cctx.g_loop = nullptr;
-    delete cctx.g_poller;
-    cctx.g_poller = nullptr;
+    // curl >= 8 invokes the socket callback (CURL_POLL_REMOVE) from within
+    // curl_multi_cleanup(); keep the poller alive until that completes.
     CURLMcode ret = curl_multi_cleanup(cctx.g_libcurl_multi);
     if (ret != CURLM_OK)
         LOG_ERROR("libcurl-multi cleanup error: ", curl_multi_strerror(ret));
     cctx.g_libcurl_multi = nullptr;
+    delete cctx.g_poller;
+    cctx.g_poller = nullptr;
     safe_delete(reset_handler);
     LOG_INFO("libcurl finished");
 }
