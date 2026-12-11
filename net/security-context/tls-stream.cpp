@@ -217,7 +217,10 @@ public:
             ERR_error_string_n(ERR_get_error(), errbuf, MAX_ERRSTRING_SIZE);
             LOG_ERROR_RETURN(0, , "Failed to initial TLS: ", errbuf);
         }
+#if OPENSSL_VERSION_NUMBER < 0x10100000LL
+        // 1.0.2 only: later versions expand this to an unused expression (-Werror).
         SSL_CTX_set_ecdh_auto(ctx, 1);
+#endif
         SSL_CTX_set_alpn_select_cb(ctx, ctx_alpn_select_cb, this);
     }
 
