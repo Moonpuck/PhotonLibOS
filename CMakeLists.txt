@@ -126,6 +126,26 @@ photon_cc_flags(IF ((CMAKE_SYSTEM_PROCESSOR STREQUAL aarch64) OR (CMAKE_SYSTEM_P
 #   include:    XXX_INCLUDE_DIRS
 #   lib:        XXX_LIBRARIES
 #   source:     PHOTON_XXX_SOURCE
+#
+# musl: only the bundled recipes are supported. System packages of the same name
+# are not the combination photon is tested against and fail late, at link or run
+# time; fuse, e2fsprogs and gsasl have no recipe and still come from the system.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Alpine's gcc spells the libc out in the target triple (x86_64-alpine-linux-musl).
+    execute_process(COMMAND ${CMAKE_C_COMPILER} -dumpmachine
+            OUTPUT_VARIABLE _photon_compiler_target
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET)
+    if (_photon_compiler_target MATCHES "musl")
+        if (NOT PHOTON_BUILD_DEPENDENCIES)
+            message(FATAL_ERROR
+                    "musl detected (${_photon_compiler_target}): reconfigure with "
+                    "-D PHOTON_BUILD_DEPENDENCIES=ON so that dependencies are "
+                    "built from source against the same toolchain.")
+        endif ()
+        message(STATUS "musl detected (${_photon_compiler_target}): dependencies from source")
+    endif ()
+endif ()
 
 # Resolve the PHOTON_ENABLE_FUSE tri-state into _fuse_enabled / _fuse_pkg /
 # _fuse_version, which the fuse module below consumes.
@@ -390,10 +410,19 @@ endif ()
 # Link photon static lib
 add_library(photon_static STATIC $<TARGET_OBJECTS:photon_obj>)
 set_target_properties(photon_static PROPERTIES OUTPUT_NAME photon_sole)
-target_link_libraries(photon_static
-        PRIVATE ${static_deps}
-        PUBLIC ${shared_deps} photon_headers
-)
+if (LINUX)
+    # static_deps is collected before curl's own deps, so the archives have to be
+    # rescanned until every symbol is resolved.
+    target_link_libraries(photon_static
+            PRIVATE -Wl,--start-group ${static_deps} -Wl,--end-group
+            PUBLIC ${shared_deps} photon_headers
+    )
+else ()
+    target_link_libraries(photon_static
+            PRIVATE ${static_deps}
+            PUBLIC ${shared_deps} photon_headers
+    )
+endif ()
 
 # Merge photon_static (+ weak archives and any ARCHIVE deps) into a single
 # distributable libphoton.a. Do NOT link against this target directly.
