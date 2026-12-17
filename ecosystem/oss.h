@@ -22,6 +22,7 @@ limitations under the License.
 #include <photon/common/ordered_span.h>
 #include <photon/common/stream.h>
 #include <photon/common/string_view.h>
+#include <photon/ecosystem/aliyun_credentials.h>
 #include <photon/net/http/headers.h>
 #include <photon/net/http/verb.h>
 #include <sys/uio.h>
@@ -31,7 +32,7 @@ limitations under the License.
 #include <vector>
 
 namespace photon {
-namespace objstore {
+namespace aliyun {
 
 using StringKV = ordered_string_kv;
 
@@ -77,16 +78,6 @@ struct ClientOptions {
   IPVersion ip_version = IPVersion::kBoth;
 };
 
-// Object metadata filled by the read APIs. Fields are filled only on
-// success; always check has_xxx() before reading a field.
-//   head_object, get_object_range, batch_get_objects: all fields.
-//   get_object_meta: size, mtime, etag only -- the GetObjectMeta API does
-//     not return type/storage_class/crc64.
-struct ObjectMeta {
-  uint8_t flags = 0;
-
-  void reset() { flags = 0; }
-
 #define DEFINE_OPTIONAL_FIELD(type, name, flag)                  \
   static_assert((flag) > 0 && ((flag) & ((flag) - 1)) == 0,      \
                 "Flag must be a power of two");                  \
@@ -104,12 +95,37 @@ struct ObjectMeta {
     flags &= ~(flag);                                            \
   }
 
+// Request encryption parameters and response attributes; verification belongs to the caller.
+struct ServerSideEncryption {
+  uint8_t flags = 0;
+
+  DEFINE_OPTIONAL_FIELD(std::string, algorithm, 1 << 0)
+  DEFINE_OPTIONAL_FIELD(std::string, kms_key_id, 1 << 1)
+  // x-oss-server-side-data-encryption, distinct from the SSE mode.
+  DEFINE_OPTIONAL_FIELD(std::string, data_algorithm, 1 << 2)
+  DEFINE_OPTIONAL_FIELD(std::string, request_id, 1 << 3)
+
+  void reset() { flags = 0; }
+};
+
+// Object metadata filled by the read APIs. Fields are filled only on
+// success; always check has_xxx() before reading a field.
+//   head_object, get_object_range, batch_get_objects: all fields.
+//   get_object_meta: size, mtime, etag only -- the GetObjectMeta API does
+//     not return type/storage_class/crc64.
+struct ObjectMeta {
+  uint8_t flags = 0;
+
+  void reset() { flags = 0; }
+
   DEFINE_OPTIONAL_FIELD(size_t, size, 1)
   DEFINE_OPTIONAL_FIELD(time_t, mtime, 1 << 1)
   DEFINE_OPTIONAL_FIELD(std::string, etag, 1 << 2)
   DEFINE_OPTIONAL_FIELD(std::string, type, 1 << 3)  // Appendable/Normal/...
   DEFINE_OPTIONAL_FIELD(std::string, storage_class, 1 << 4)
   DEFINE_OPTIONAL_FIELD(uint64_t, crc64, 1 << 5)
+  // Optional, caller-owned output; unchanged on failure. reset() preserves this pointer.
+  ServerSideEncryption* sse = nullptr;
 
 #undef DEFINE_OPTIONAL_FIELD
 };
@@ -157,6 +173,11 @@ struct ObjectCopyOptions {
   bool set_mime = false;
 
   OptValue<uint64_t> crc64;
+  // Pre-set source_meta.etag binds CopyObject to the observed source version.
+  ObjectMeta source_meta;
+  // Optional, caller-owned in/out; empty request fields mean observe only.
+  // Success replaces *sse; failure leaves it unchanged. Restore the policy before reuse.
+  ServerSideEncryption* sse = nullptr;
 };
 
 struct ObjectPartCopyOptions {
@@ -181,13 +202,7 @@ struct ListObjectsCBParameters {
 
 using ListObjectsCallback = Delegate<int, const ListObjectsCBParameters&>;
 
-struct CredentialParameters {
-  std::string accessKeyId;
-  std::string accessKeySecret;
-  std::string securityToken;
-};
-
-class Authenticator : Object {
+class Authenticator : public CredentialProvider {
  public:
   struct SignParameters {
     std::string_view region, endpoint, bucket, object;
@@ -199,7 +214,7 @@ class Authenticator : Object {
   virtual int sign(photon::net::http::Headers& headers,
                    const SignParameters& params) = 0;
 
-  virtual const CredentialParameters* get_credentials() { return nullptr; }
+  const CredentialParameters* get_credentials() override { return nullptr; }
 
   // may be ignored for some implementations
   virtual void set_credentials(CredentialParameters&& credentials) = 0;
@@ -231,6 +246,16 @@ struct ObjectUploadOptions {
 
   // outputs
   std::string *etag = nullptr;
+  // Optional, caller-owned: in/out for PutObject, output only for Append/Part/Complete.
+  // Empty request fields mean observe only. Success replaces *sse; failure leaves it unchanged.
+  // Restore the policy before reusing PutObject; output-only calls need no reset.
+  ServerSideEncryption* sse = nullptr;
+};
+
+struct MultipartUploadOptions {
+  // Optional, caller-owned in/out; empty request fields mean observe only.
+  // Success replaces *sse; failure leaves it unchanged. Restore the policy before reuse.
+  ServerSideEncryption* sse = nullptr;
 };
 
 // [WARNING] Retry-safety MUST be made sure. The framework re-calls from the 
@@ -374,8 +399,9 @@ class Client : public Object {
                           std::string_view dst_object,
                           ObjectCopyOptions& opts) = 0;
 
-  virtual int init_multipart_upload(std::string_view object,
-                                    void** context) = 0;
+  // Complete/Abort consume context on every outcome; finish all Parts first.
+  virtual int init_multipart_upload(std::string_view object, void** context,
+                                    MultipartUploadOptions* opts = nullptr) = 0;
 
   // return value is the part size if the operation succeeds, otherwise
   // return -1.
@@ -487,6 +513,7 @@ class Client : public Object {
   virtual int get_object_meta(std::string_view obj, ObjectMeta& meta) = 0;
 
   virtual void set_credentials(CredentialParameters&& credentials) = 0;
+
 };
 
 Client* new_oss_client(const ClientOptions& opt, Authenticator* auth);
@@ -501,6 +528,14 @@ Authenticator* new_basic_oss_authenticator(
 // if cache_ttl_secs is 0, the original authenticator will be returned.
 Authenticator* new_cached_oss_authenticator(Authenticator* auth,
                                             uint32_t cache_ttl_secs = 60);
+
+// Signs with credentials obtained from `provider`, so temporary credentials
+// can rotate under one client. On success the returned authenticator owns
+// `provider`; set_credentials() has nothing to replace and is ignored. Avoid
+// wrapping it in a cached authenticator unless the cache lifetime is shorter
+// than the provider's credential lifetime.
+Authenticator* new_provider_oss_authenticator(
+    CredentialProvider* provider);
 
 // one typical CustomAutheticator example
 /*class CustomAuthenticator : public Authenticator {
@@ -525,5 +560,7 @@ Authenticator* new_cached_oss_authenticator(Authenticator* auth,
     auth_->set_credentials(std::move(credentials));
   }
 };*/
-}  // namespace objstore
+}  // namespace aliyun
+
+namespace objstore = aliyun;
 }  // namespace photon

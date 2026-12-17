@@ -45,6 +45,7 @@ limitations under the License.
 #include <photon/common/alog-functionptr.h>
 #include <photon/thread/thread-key.h>
 #include <photon/thread/arch.h>
+#include "asan.h"
 
 /* notes on the scheduler:
 
@@ -294,7 +295,7 @@ namespace photon
 #endif
         }
 
-        void die() __attribute__((always_inline));
+        void die() __attribute__((always_inline, noreturn));
         // `waitq_locked` tells that the caller is already holding this->waitq->lock,
         // as photon::spinlock is NOT recursive
         void dequeue_ready_atomic(states newstat = states::READY,
@@ -309,27 +310,12 @@ namespace photon
             assert(state == states::DONE);
             // `buf` and `stack_size` will always store on register
             // when calling deallocating.
+            ASAN_UNPOISON_STACK(buf, stack_size);
             photon_thread_dealloc(buf, stack_size);
         }
     };
 
-#if defined(__has_feature)
-#   if __has_feature(address_sanitizer) // for clang
-#       ifndef __SANITIZE_ADDRESS__
-#           define __SANITIZE_ADDRESS__ // GCC already sets this
-#       endif
-#   endif
-#endif
-
 #ifdef __SANITIZE_ADDRESS__
-    extern "C" {
-    // Check out sanitizer/asan-interface.h in compiler-rt for documentation.
-    void __sanitizer_start_switch_fiber(void** fake_stack_save, const void* bottom,
-                                        size_t size);
-    void __sanitizer_finish_switch_fiber(void* fake_stack_save,
-                                         const void** bottom_old, size_t* size_old);
-    }
-
     static void asan_start(void** save, thread* to) {
         void* bottom = to->buf ? to->buf : to->stackful_alloc_top;
         __sanitizer_start_switch_fiber(save, bottom,
@@ -2170,7 +2156,12 @@ insert_list:
     static void* idler(void*) {
         RunQ rq;
         auto last_idle = now;
+        // Count switch pairs (out and back for a single runnable peer).
+        // Probe after 32 switches initially and at most 2048 when quiet.
+        constexpr uint32_t initial_interval = 16, max_interval = 1024;
+        uint32_t interval = initial_interval;
         auto vcpu = rq.current->get_vcpu();
+        uint64_t last_poll_switch = vcpu->switch_count;
         while (vcpu->state != states::DONE) {
             while (unlikely(resume_threads_inlined(vcpu, rq) > 0) ||
                    likely(!AtomicRunQ(rq).single())   ||
@@ -2178,10 +2169,17 @@ insert_list:
                 thread_yield();
                 if (vcpu->state == states::DONE)
                     break;
-                if (unlikely(sat_sub(now, last_idle) >= 1000ULL)) {
-                    vcpu->master_event_engine->wait_and_fire_events(0);
-                    last_idle = now;
-                }
+                if (vcpu->switch_count - last_poll_switch < uint64_t(interval) * 2 &&
+                    sat_sub(now, last_idle) < 1000ULL) continue;
+                auto n = vcpu->master_event_engine->wait_and_fire_events(0);
+                if (n > 0)
+                    interval = initial_interval;
+                else if (n == 0)
+                    interval = min(interval + (interval + 1) / 2, max_interval);
+                else
+                    interval = max_interval;
+                last_poll_switch = vcpu->switch_count;
+                last_idle = now;
             }
             if (vcpu->state == states::DONE)
                 break;
@@ -2194,6 +2192,8 @@ insert_list:
                 sat_sub(sleepq.front()->ts_wakeup, now));
             vcpu->master_event_engine->wait_and_fire_events(usec);
             last_idle = now;
+            interval = initial_interval;
+            last_poll_switch = vcpu->switch_count;
         }
         return nullptr;
     }
