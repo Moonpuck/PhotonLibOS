@@ -26,7 +26,9 @@ limitations under the License.
 #include <fuse.h>
 #endif
 
+#if FUSE_USE_VERSION >= 30
 #include <liburing.h>
+#endif
 
 namespace photon {
 namespace fs {
