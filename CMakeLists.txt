@@ -12,6 +12,7 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 # Utility Modules and Find Modules
 include(FindPackageHandleStandardArgs)
 include(CheckCXXCompilerFlag)
+include(CheckSymbolExists)
 include(FetchContent)
 include(ProcessorCount)
 include(ExternalProject)
@@ -22,6 +23,7 @@ include(CMake/photon-helpers.cmake)
 photon_option(PHOTON_CXX_STANDARD        STRING "14"  "C++ standard")
 photon_option(PHOTON_BUILD_TESTING       BOOL   OFF   "enable build testing")
 photon_option(PHOTON_BUILD_WITH_ASAN     BOOL   OFF   "build with asan")
+photon_option(PHOTON_BUILD_STATIC        BOOL   OFF   "link executables as fully static binaries; forces source-built dependencies (Linux only)")
 photon_option(PHOTON_ENABLE_URING        BOOL   OFF   "enable io_uring function")
 photon_option(PHOTON_ENABLE_FUSE         STRING "OFF" "enable fuse version, OFF for disable, ON/2 for libfuse2, 3 for libfuse3")
 photon_option(PHOTON_GLOBAL_INIT_OPENSSL BOOL   ON    "Turn this off if any of your third-party libs inits old-version OpenSSL as well,
@@ -86,6 +88,24 @@ photon_source(KCP_SOURCE        "https://github.com/skywind3000/kcp/archive/refs
 # warnings, C++ standard, LINUX flag, default build type, module path and output
 # directories. See CMake/photon-helpers.cmake.
 photon_configure_build()
+
+# musl has no <execinfo.h>; gate the backtrace-based diagnostics on a probe.
+check_symbol_exists(backtrace "execinfo.h" PHOTON_HAVE_BACKTRACE)
+
+# PHOTON_BUILD_STATIC links every executable this build produces with -static, so
+# libc and every dependency must be available as static archives. Source-built
+# dependencies are all archives; system packages mostly ship shared objects, so
+# the dependency build is forced on. Modules without a source recipe (fuse, extfs,
+# sasl, rsocket) resolve to .so files and are rejected below if enabled.
+if (PHOTON_BUILD_STATIC)
+    if (NOT LINUX)
+        message(FATAL_ERROR "PHOTON_BUILD_STATIC is only supported on Linux")
+    endif ()
+    if (NOT PHOTON_BUILD_DEPENDENCIES)
+        message(STATUS "PHOTON_BUILD_STATIC=ON forces PHOTON_BUILD_DEPENDENCIES=ON")
+        set(PHOTON_BUILD_DEPENDENCIES ON)
+    endif ()
+endif ()
 
 # Per-configuration optimization levels (CMake exposes no optimization-level knob
 # of its own; C mirrors C++) plus a few global switches.
@@ -317,6 +337,7 @@ add_library(photon_features INTERFACE)
 photon_feature(IF PHOTON_GLOBAL_INIT_OPENSSL   DEFS PHOTON_GLOBAL_INIT_OPENSSL)
 photon_feature(IF PHOTON_ENABLE_MIMIC_VDSO     DEFS ENABLE_MIMIC_VDSO=on)
 photon_feature(IF PHOTON_DEFAULT_LOG_LEVEL     DEFS DEFAULT_LOG_LEVEL=${PHOTON_DEFAULT_LOG_LEVEL})
+photon_feature(IF PHOTON_HAVE_BACKTRACE        DEFS PHOTON_HAVE_BACKTRACE=1)
 
 # Create the per-module INTERFACE libraries now that the Photon::<dep> targets
 # exist, then compile every enabled module's sources once into a single object
@@ -362,6 +383,27 @@ photon_append_if(static_deps IF PHOTON_BUILD_OCF_CACHE ITEMS ocf_cache_lib)
 # may return a .so/.dylib); route those to shared_deps too, for max compatibility.
 photon_reclassify_shared_deps(static_deps shared_deps)
 
+# A fully static link refuses shared objects. Every source-built recipe produces
+# archives, so a .so here means a dependency came from the system (fuse, e2fsprogs,
+# gsasl and rdmacore have no recipe; DPDK/SPDK build shared). Report the offending
+# paths at configure time rather than letting `ld -static` fail at the end.
+if (PHOTON_BUILD_STATIC)
+    set(_photon_shared_dep_paths)
+    foreach (dep ${static_deps} ${shared_deps})
+        if (dep MATCHES "\\.so(\\.[0-9]+)*$" OR dep MATCHES "\\.dylib$")
+            list(APPEND _photon_shared_dep_paths ${dep})
+        endif ()
+    endforeach ()
+    if (_photon_shared_dep_paths)
+        list(REMOVE_DUPLICATES _photon_shared_dep_paths)
+        list(JOIN _photon_shared_dep_paths "\n  " _photon_shared_dep_paths_text)
+        message(FATAL_ERROR
+                "PHOTON_BUILD_STATIC=ON requires static libraries, but these dependencies resolved to shared objects:\n  ${_photon_shared_dep_paths_text}\n"
+                "Disable the modules that need them (for example PHOTON_ENABLE_FUSE=OFF, "
+                "PHOTON_ENABLE_EXTFS=OFF, PHOTON_ENABLE_SASL=OFF), or provide static archives.")
+    endif ()
+endif ()
+
 set(version_scripts)
 if (LINUX)
     list(APPEND version_scripts "-Wl,--version-script=${PROJECT_SOURCE_DIR}/tools/libaio.map")
@@ -390,8 +432,15 @@ endif ()
 # Link photon static lib
 add_library(photon_static STATIC $<TARGET_OBJECTS:photon_obj>)
 set_target_properties(photon_static PROPERTIES OUTPUT_NAME photon_sole)
+# static_deps is collected before curl's own deps, so the archives have to be
+# rescanned until every symbol is resolved.
+if (LINUX)
+    set(_photon_static_deps -Wl,--start-group ${static_deps} -Wl,--end-group)
+else ()
+    set(_photon_static_deps ${static_deps})
+endif ()
 target_link_libraries(photon_static
-        PRIVATE ${static_deps}
+        PRIVATE ${_photon_static_deps}
         PUBLIC ${shared_deps} photon_headers
 )
 
@@ -447,12 +496,14 @@ get_property(_blk_vduse_enabled GLOBAL PROPERTY PHOTON_MODULE_blk_vduse_ENABLED)
 if (_blk_vduse_enabled)
     add_executable(vduse-cli blk/vduse-cli.cc)
     target_link_libraries(vduse-cli PRIVATE photon_static)
+    photon_force_static_link(vduse-cli)
 endif ()
 
 get_property(_blk_vhost_user_enabled GLOBAL PROPERTY PHOTON_MODULE_blk_vhost_user_ENABLED)
 if (_blk_vhost_user_enabled)
     add_executable(vhost-user-cli blk/vhost-user-cli.cc)
     target_link_libraries(vhost-user-cli PRIVATE photon_static)
+    photon_force_static_link(vhost-user-cli)
 endif ()
 
 # Build examples and test cases
@@ -470,6 +521,15 @@ if (PHOTON_BUILD_TESTING)
 
     target_include_directories(photon_shared PUBLIC ${CURL_INCLUDE_DIRS} ${GFLAGS_INCLUDE_DIRS} ${GOOGLETEST_INCLUDE_DIRS})
     target_link_libraries(photon_shared PUBLIC ${CURL_LIBRARIES} ${GFLAGS_LIBRARIES} ${GOOGLETEST_LIBRARIES})
+    if (PHOTON_BUILD_STATIC)
+        # Static test binaries link photon_static instead of photon_shared, so
+        # the test-only libraries (fetched, not part of libphoton) ride on an
+        # interface target of their own rather than on photon_static's usage
+        # requirements, which would leak them into examples and the blk tools.
+        add_library(photon_test_deps INTERFACE)
+        target_include_directories(photon_test_deps INTERFACE ${GFLAGS_INCLUDE_DIRS} ${GOOGLETEST_INCLUDE_DIRS})
+        target_link_libraries(photon_test_deps INTERFACE ${GFLAGS_LIBRARIES} ${GOOGLETEST_LIBRARIES})
+    endif ()
     target_compile_definitions(photon_obj PRIVATE CURL_STATICLIB)
     link_libraries(ci-tools)
 

@@ -7,12 +7,18 @@
 #                 [LIBS <lib>...] [DEFS <def>...] [INCLUDES <dir>...] [NO_REGISTER])
 #
 #   Build executable <name> from the given sources, link it against photon_shared
-#   (plus any extra LIBS), and register it with CTest via
+#   (photon_static, with -static, when PHOTON_BUILD_STATIC is on) plus any extra
+#   LIBS, and register it with CTest via
 #   `add_test(NAME <name> COMMAND <name>)` unless NO_REGISTER is given.
 function(photon_add_test name)
     cmake_parse_arguments(PARSE_ARGV 1 arg "NO_REGISTER" "" "LIBS;DEFS;INCLUDES")
     add_executable(${name} ${arg_UNPARSED_ARGUMENTS})
-    target_link_libraries(${name} PRIVATE photon_shared ${arg_LIBS})
+    if (PHOTON_BUILD_STATIC)
+        target_link_libraries(${name} PRIVATE photon_static ${arg_LIBS} photon_test_deps)
+    else ()
+        target_link_libraries(${name} PRIVATE photon_shared ${arg_LIBS})
+    endif ()
+    photon_force_static_link(${name})
     if (arg_INCLUDES)
         target_include_directories(${name} PRIVATE ${arg_INCLUDES})
     endif ()
@@ -33,6 +39,7 @@ function(photon_add_example name)
     cmake_parse_arguments(PARSE_ARGV 1 arg "" "" "LIBS;DEFS")
     add_executable(${name} ${arg_UNPARSED_ARGUMENTS})
     target_link_libraries(${name} PRIVATE ${arg_LIBS} photon_static)
+    photon_force_static_link(${name})
     if (arg_DEFS)
         target_compile_definitions(${name} PRIVATE ${arg_DEFS})
     endif ()

@@ -22,6 +22,8 @@ limitations under the License.
 #include <stdlib.h>
 
 #ifdef __linux__
+#include <limits.h>
+#include <unistd.h>
 bool popen_test(const std::string& cmd, int expect = 0) {
     puts(cmd.c_str());
     auto p = popen(cmd.c_str(), "r");
@@ -52,6 +54,16 @@ std::string libpath(uint64_t pid) {
         popen_read("cat /proc/" + std::to_string(pid) +
                    "/maps | grep libphoton | tr -s ' ' | cut -f 6 -d ' '"
                    " | head -n 1");
+    if (path.empty()) {
+        // A statically linked test has no libphoton mapping in /proc/maps;
+        // its libphoton.a/.so live in the directory containing the executable.
+        char exe[PATH_MAX];
+        auto n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        if (n > 0) {
+            exe[n] = '\0';
+            path = exe;
+        }
+    }
     EXPECT_FALSE(path.empty());
     char* tp = strdup(path.c_str());
     path = dirname(tp);

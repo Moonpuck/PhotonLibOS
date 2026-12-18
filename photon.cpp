@@ -155,9 +155,8 @@ next:
     return 0;
 }
 
-int init(uint64_t event_engine, uint64_t io_engine, const PhotonOptions& options) {
-    return __photon_init(event_engine, io_engine, options);
-}
+// Default init() wrapper lives in common/photon-init.cpp so a test binary can
+// override photon::init() without colliding with photon.cpp.o in static links.
 
 static std::vector<Delegate<void>>& get_hook_vector() {
     thread_local std::vector<Delegate<void>> hooks;

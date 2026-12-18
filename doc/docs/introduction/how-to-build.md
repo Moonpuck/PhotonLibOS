@@ -167,6 +167,7 @@ ctest
 |     CMAKE_BUILD_TYPE      | Release |  Build type. Could be `Debug`/`Release`/`RelWithDebInfo`  |
 |   PHOTON_BUILD_TESTING    |   OFF   |               Build examples and test code                |
 | PHOTON_BUILD_DEPENDENCIES |   OFF   | Don't find local libs, but build dependencies from source |
+|    PHOTON_BUILD_STATIC    |   OFF   | Link executables statically to libc and dependencies (Linux only; forces PHOTON_BUILD_DEPENDENCIES=ON) |
 |    PHOTON_CXX_STANDARD    |   14    |           Affects gcc argument of `-std=c++xx`            |
 |    PHOTON_ENABLE_URING    |   OFF   |           Enable io_uring. Requires `liburing`            |
 |    PHOTON_ENABLE_FUSE     |   OFF   |              Enable fuse. Requires `libfuse`, Could be `OFF`/`ON`/`2`/`3`              |

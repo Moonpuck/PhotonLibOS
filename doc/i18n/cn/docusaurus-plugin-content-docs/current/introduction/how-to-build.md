@@ -171,6 +171,7 @@ ctest
 |     CMAKE_BUILD_TYPE      | Release | Build类型，可以是 `Debug`/`Release`/`RelWithDebInfo` |
 |   PHOTON_BUILD_TESTING    |   OFF   |                  是否编译样例和测试程序                   |
 | PHOTON_BUILD_DEPENDENCIES |   OFF   |             不查找本地库作为依赖，而是源码编译第三方依赖             |
+|    PHOTON_BUILD_STATIC    |   OFF   |        可执行文件全静态链接 libc 与所有依赖（仅 Linux，自动开启 PHOTON_BUILD_DEPENDENCIES=ON）        |
 |    PHOTON_CXX_STANDARD    |   14    |              C++标准，影响`-std=c++xx`              |
 |    PHOTON_ENABLE_URING    |   OFF   |            开启 io_uring，需要`liburing`            |
 |    PHOTON_ENABLE_FUSE     |   OFF   |             开启 fuse. 需要 `libfuse`，可以是`OFF`/`ON`/`2`/`3` |

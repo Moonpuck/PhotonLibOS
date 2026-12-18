@@ -125,6 +125,16 @@ macro(photon_configure_build)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/output)
 endmacro ()
 
+# Link an executable fully statically when PHOTON_BUILD_STATIC is on: -static
+# makes the linker resolve libc/libstdc++ and every dependency from the static
+# archives and fail if a shared object is still on the link line. Normal builds
+# leave executables dynamically linked.
+function(photon_force_static_link target)
+    if (PHOTON_BUILD_STATIC)
+        target_link_options(${target} PRIVATE -static)
+    endif ()
+endfunction ()
+
 # Resolve the PHOTON_ENABLE_FUSE tri-state into the variables the fuse module
 # consumes: _fuse_enabled (OFF disables), _fuse_pkg (fuse|fuse3) and
 # _fuse_version (29|317). A macro so the results land in the caller's scope.
